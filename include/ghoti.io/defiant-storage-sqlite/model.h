@@ -163,7 +163,7 @@ GDEFSSQLITE_API void gdefssqlite_dialect(GDEFSSQL_Dialect * out);
 
 /**
  * @brief The entity backend over a directory of tenant files, for
- * gdefstor_store_create_model() or for a caller that wraps it.
+ * gdefstor_store_open() or for a caller that wraps it.
  *
  * @param directory Holds the tenant files. NULL or empty is
  *   ::GDEFSSQLITE_ERR_INVALID. Copied.
