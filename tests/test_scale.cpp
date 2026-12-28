@@ -48,6 +48,7 @@
 #include "model_util.h"
 #include "tmpdir.h"
 
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -140,6 +141,9 @@ Big * g_big = nullptr;
  * indexes, one line whose sku is one of 2,000 (five orders each), and a
  * title that is "common" in en, the source (the title is the one translatable
  * field; the rest every language shares). */
+/* One language, "en". */
+const GDEFSTOR_QueryLanguage kOne = {"en", 2};
+
 Node Order(int i) {
   Node n;
   n.Set("number", Txt(Id('N', i, 5)));
@@ -512,8 +516,11 @@ GDEFSTOR_Query Page(const GDEFSTOR_QueryNode * where, uint64_t limit = 20,
   GDEFSTOR_Query q;
   std::memset(&q, 0, sizeof q);
   q.size = sizeof q;
-  q.language = lang;
-  q.language_len = std::strlen(lang);
+  /* A query borrows its order, so each one is kept. */
+  static std::deque<GDEFSTOR_QueryLanguage> orders;
+  orders.push_back({lang, std::strlen(lang)});
+  q.languages = &orders.back();
+  q.language_count = 1;
   q.where = where;
   q.limit = limit;
   return q;
@@ -727,7 +734,7 @@ TEST_F(Scale, AListPageReadsThePageAndTheCountReadsTheAnswer) {
   uint64_t n = 0;
   Cost count = Measure([&]() {
     ASSERT_EQ(GDEFSTOR_OK, gdefstor_entity_count(g_big->store, kTenant, 2,
-        "shop.order", 10, "en", 2, nullptr, &n));
+        "shop.order", 10, &kOne, 1, nullptr, &n));
   });
   EXPECT_GE(n, (uint64_t)g_big->orders);
   EXPECT_LE(count.vm, 60 * (n + 1) + 6000) << Describe(count);
@@ -742,7 +749,7 @@ TEST_F(Scale, AFilteredCountReadsTheAnswer) {
       q.Values({Txt("b123")}));
   Cost c = Measure([&]() {
     ASSERT_EQ(GDEFSTOR_OK, gdefstor_entity_count(g_big->store, kTenant, 2,
-        "shop.order", 10, "en", 2, where, &n));
+        "shop.order", 10, &kOne, 1, where, &n));
   });
   EXPECT_EQ(uint64_t(g_big->orders / 1000), n);
   ExpectIndexed(c, n, "count of bucket = 'b123'");

@@ -236,7 +236,8 @@ GDEFSTOR_Result CountTitled(GDEFSTOR_Store * store, const std::string & title,
   n.right.kind = GDEFSTOR_QUERY_VALUES;
   n.right.values = &v;
   n.right.value_count = 1;
-  return gdefstor_entity_count(store, kTenant, 2, "site.article", 12, "en", 2,
+  static const GDEFSTOR_QueryLanguage one = {"en", 2};
+  return gdefstor_entity_count(store, kTenant, 2, "site.article", 12, &one, 1,
       &n, out);
 }
 

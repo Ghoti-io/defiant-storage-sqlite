@@ -162,7 +162,7 @@ What the counts show about the SQL layer's shapes on SQLite:
 - A filter on an indexed field is `rid IN (SELECT ent FROM <current table>
   WHERE lang = ? AND v = ?)`; SQLite runs the subquery on the index
   `(v, lang, ent)`, searching `(v=? AND lang=?)`, and seeks each entity by
-  its row. A query reads one language (story S6a2), so an equality reads that
+  its row. Each select of a filter names one language, so an equality reads that
   language's index entries only: at 10,000 entities in three languages, a
   value the other two languages share with every entity costs nothing to rule
   out in the third (`Scale.AFieldQueryInOneLanguageReadsOnlyItsLanguage`). A
