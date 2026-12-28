@@ -89,6 +89,8 @@ void Refused(void * ctx, int result, const char * text, size_t len) {
 
 }  // namespace
 
+void (*ModelBackendHook)(GDEFSTOR_ModelBackend *) = nullptr;
+
 extern "C" GDEFSTOR_Result ModelOpen(GDEFSTOR_Store ** out,
     const GDEFSTOR_Allocator * alloc) {
   Opened o;
@@ -118,6 +120,9 @@ extern "C" GDEFSTOR_Result ModelOpen(GDEFSTOR_Store ** out,
                   << what;
   };
   GDEFSTOR_ModelBackend teed = tee::TeeOf(o.tee, model);
+  if (ModelBackendHook != nullptr) {
+    ModelBackendHook(&teed);
+  }
   GDEFSTOR_Result port = gdefstor_store_open(&teed, alloc, nullptr, out);
   if (port != GDEFSTOR_OK) {
     model.destroy(model.ctx);
