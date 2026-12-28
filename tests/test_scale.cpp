@@ -138,7 +138,8 @@ Big * g_big = nullptr;
 /* An order: number N.. (unique), bucket b000..b999 (ten orders each),
  * amount = i, the buyer c0000..c0999 (ten orders each), a note nothing
  * indexes, one line whose sku is one of 2,000 (five orders each), and a
- * title that is "common" in en (and de, below). */
+ * title that is "common" in en, the source (the title is the one translatable
+ * field; the rest every language shares). */
 Node Order(int i) {
   Node n;
   n.Set("number", Txt(Id('N', i, 5)));
@@ -154,15 +155,15 @@ Node Order(int i) {
   return n;
 }
 
-/* The order's tree in fr or de: the same, without the personal contact (its
- * blind rows and subject stay the en tree's alone), and a title that is the
- * order's own in fr, f00000..f09999, and "common" in de. */
+/* The order's translation into fr or de: what it restates of the shared
+ * values, without the line (a shared item of a record that has no ids yet) and
+ * the personal contact, and a title that is the order's own in fr,
+ * f00000..f09999, and "gemein" in de. */
 Node Translated(int i, char lang) {
   Node n = Order(i);
   n.vals.erase("contact");
-  if (lang == 'f') {
-    n.Set("title", Txt(Id('f', i, 5)));
-  }
+  n.kids.clear(); /* the line */
+  n.Set("title", Txt(lang == 'f' ? Id('f', i, 5) : "gemein"));
   return n;
 }
 
@@ -248,7 +249,8 @@ class Scale : public ::testing::Test {
     ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.cust",
         {Field("region", T, IDX), Field("name", T)}));
     ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.order",
-        {Field("number", T, IDX), Field("title", T, IDX),
+        {Field("number", T, IDX),
+            Field("title", T, IDX | GDEFSTOR_FIELD_TRANSLATABLE),
             Field("bucket", T, IDX), Field("amount", I, IDX), Field("buyer", R, IDX), Field("note", T),
             Field("contact", T, PER),
             Group("lines", MUL, {Field("sku", T, IDX), Field("qty", I)})}));
@@ -750,18 +752,18 @@ TEST_F(Scale, AFilteredCountReadsTheAnswer) {
 /* ---- one language of three (story S6a2) --------------------------------- */
 
 /* A query binds one language, and a field's index is (value, language,
- * entity), so an equality reads its language's entries and never the
- * others'. "title" is "common" in en and de for every order and the order's
- * own in fr: in fr, "common" matches nothing, and an index without the
- * language would read the 20,000 entries of the other two to learn that; in
- * fr, one order's title is one entry. The plan's search names the language
- * beside the value. */
+ * entity), so an equality on a translatable field reads the entries of the
+ * value in the query's language and in the '' rows, never another
+ * language's. "gemein" is every order's title in de and no order's in en, the
+ * source: in fr it matches nothing, and an index without the language would
+ * read the 20,000 de entries to learn that; in fr, one order's title is one
+ * entry. The plan's search names the language beside the value. */
 TEST_F(Scale, AFieldQueryInOneLanguageReadsOnlyItsLanguage) {
   const std::string ix = IndexOf("shop.order", "title");
   {
     Q q;
     GDEFSTOR_Query query = Page(q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("title"),
-        q.Values({Txt("common")})), 20, "fr");
+        q.Values({Txt("gemein")})), 20, "fr");
     std::vector<std::string> ids;
     uint64_t total = 9;
     Cost c = Measure([&]() {
@@ -769,7 +771,7 @@ TEST_F(Scale, AFieldQueryInOneLanguageReadsOnlyItsLanguage) {
           &total));
     });
     EXPECT_EQ(0u, total);
-    ExpectIndexed(c, 0, "title = 'common' in fr");
+    ExpectIndexed(c, 0, "title = 'gemein' in fr");
     ExpectPlanNames(c, "shop.order", {ix});
     for (const std::string & sql : Compiled(c, "shop.order")) {
       std::string plan = Plan(sql);
