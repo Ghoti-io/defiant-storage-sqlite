@@ -375,7 +375,7 @@ TEST(ModelFiles, EveryTableAndIndexIsARecordedStep) {
   EXPECT_EQ(recorded, in_file);
   /* Each group table's and current table's columns past the fixed ones. */
   std::set<std::string> fixed = {"ent", "lang", "item", "vfrom", "vto",
-      "parent", "ord"};
+      "parent", "ord", "srev"};
   int checked = 0;
   for (const std::string & table : in_file) {
     size_t u = table.find('_');

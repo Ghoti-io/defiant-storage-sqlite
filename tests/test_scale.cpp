@@ -206,6 +206,7 @@ GDEFSTOR_Result SaveNew(GDEFSTOR_Write * w, const char * type,
   lt[nl].size = sizeof lt[nl];
   lt[nl].language = "en";
   lt[nl].language_len = 2;
+  lt[nl].is_source = 1;
   lt[nl++].tree = t;
   for (int k = 0; rc == GDEFSTOR_OK && k < 2; k++) {
     const Node * n = k == 0 ? fr : de;
