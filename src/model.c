@@ -74,6 +74,11 @@ static void fill_dialect(GDEFSSQL_Dialect * d) {
   d->upsert = GDEFSSQL_UPSERT_ON_CONFLICT;
   d->returning = 1;
   d->nulls_low = 1;
+  /* A CROSS JOIN is never reordered, no EXISTS is fenced against anything,
+   * and a SELECT joins at most 64 tables. */
+  d->lateral_joins = 0;
+  d->exists_fence = NULL;
+  d->max_joins = 64;
   d->ddl_transactional = 1;
   /* SQLite has no identifier limit; the smallest engine's is kept so that a
    * name made here is valid everywhere (AD-13). */
@@ -200,6 +205,8 @@ static GDEFSSQLITE_Result to_lib(GDEFSTOR_Result rc) {
     return GDEFSSQLITE_ERR_INVALID;
   case GDEFSTOR_ERR_BUSY:
     return GDEFSSQLITE_ERR_BUSY;
+  case GDEFSTOR_ERR_BUDGET:
+    return GDEFSSQLITE_ERR_BUDGET;
   default:
     return GDEFSSQLITE_ERR_INTERNAL;
   }

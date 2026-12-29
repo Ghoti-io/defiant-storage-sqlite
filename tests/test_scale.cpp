@@ -421,7 +421,8 @@ class Scale : public ::testing::Test {
             "'")[0] + "_e\"";
     std::vector<std::string> out;
     for (const Rec & r : c.stmts) {
-      if (!r.exec && r.sql.rfind("SELECT", 0) == 0 &&
+      if (!r.exec && (r.sql.rfind("SELECT", 0) == 0 ||
+              r.sql.rfind("WITH", 0) == 0) &&
           r.sql.find(e) != std::string::npos) {
         out.push_back(r.sql);
       }
@@ -924,6 +925,123 @@ TEST_F(Scale, AFilterOnAFieldWithNoIndexIsSeenToScan) {
 }
 
 }  // namespace
+
+/* ---- nested queries --------------------------------------------------------- */
+
+/* Customers of a region with their orders listed, and the answer's rows. */
+struct Nested {
+  Q q;
+  GDEFSTOR_NestedNode nodes[2];
+  GDEFSTOR_NestedTarget targets[2];
+  GDEFSTOR_NestedColumn columns[2];
+  GDEFSTOR_QueryLanguage language = {"en", 2};
+  GDEFSTOR_NestedQuery query;
+
+  explicit Nested(uint64_t limit) {
+    std::memset(nodes, 0, sizeof nodes);
+    std::memset(targets, 0, sizeof targets);
+    std::memset(columns, 0, sizeof columns);
+    std::memset(&query, 0, sizeof query);
+    const char * types[2] = {"shop.cust", "shop.order"};
+    for (int i = 0; i < 2; i++) {
+      targets[i].size = sizeof targets[i];
+      targets[i].type = types[i];
+      targets[i].type_len = std::strlen(types[i]);
+      nodes[i].size = sizeof nodes[i];
+      nodes[i].targets = &targets[i];
+      nodes[i].target_count = 1;
+      columns[i].size = sizeof columns[i];
+      columns[i].operand.kind = GDEFSTOR_QUERY_FIELD;
+      columns[i].operand.node = (size_t)i;
+    }
+    targets[0].where = q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("region"),
+        q.Values({Txt("r07")}));
+    nodes[0].kind = GDEFSTOR_NESTED_BASE;
+    nodes[1].kind = GDEFSTOR_NESTED_REVERSE;
+    nodes[1].field = "buyer";
+    nodes[1].field_len = 5;
+    nodes[1].listed = 1;
+    columns[0].operand.field = "name";
+    columns[0].operand.field_len = 4;
+    columns[1].operand.field = "number";
+    columns[1].operand.field_len = 6;
+    query.size = sizeof query;
+    query.nodes = nodes;
+    query.node_count = 2;
+    query.columns = columns;
+    query.column_count = 2;
+    query.languages = &language;
+    query.language_count = 1;
+    query.limit = limit;
+  }
+
+  void Run(uint64_t * total, size_t * rows) {
+    GDEFSTOR_NestedResult * r = nullptr;
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_nested_query(g_big->store, kTenant, 2, &query, &r));
+    ASSERT_TRUE(gdefstor_nested_result_total(r, total));
+    *rows = gdefstor_nested_result_rows(r);
+    gdefstor_nested_result_free(r);
+  }
+};
+
+/* One data statement a call, its text the same whatever the page holds, and
+ * every table reached by an index: the region's for the base rows and the
+ * buyer's for the list. */
+TEST_F(Scale, ANestedQueryIsOneStatementThatSeeks) {
+  std::string text[2];
+  uint64_t limits[2] = {10, 200};
+  for (int k = 0; k < 2; k++) {
+    Nested n(limits[k]);
+    uint64_t total = 0;
+    size_t rows = 0;
+    Cost c = Measure([&]() { n.Run(&total, &rows); });
+    uint64_t want = g_big->orders >= kCusts ? kCusts / 100 : 0;
+    EXPECT_EQ(want, total);
+    std::vector<std::string> data = Compiled(c, "shop.cust");
+    ASSERT_EQ(1u, data.size()) << Describe(c);
+    text[k] = data[0];
+    EXPECT_EQ(0u, c.autoindex) << Describe(c);
+    EXPECT_LE(c.vm, 200 * (uint64_t)(rows + 1) + 4000)
+        << "steps out of proportion to " << rows << " rows:\n"
+        << Describe(c);
+    ExpectPlanNames(c, "shop.cust", {IndexOf("shop.cust", "region"),
+        IndexOf("shop.order", "buyer")});
+    if (std::getenv("GDEFSSQLITE_SCALE_VERBOSE") != nullptr) {
+      std::printf("nested: %zu rows, vm %llu\n%s%s", rows,
+          (unsigned long long)c.vm, Describe(c).c_str(),
+          Plan(data[0]).c_str());
+    }
+  }
+  EXPECT_EQ(text[0], text[1]);
+}
+
+/* The membership rule over a relation: the arm that asks for a value seeks the
+ * relation by its first column's index. */
+TEST_F(Scale, MembershipSeeksTheRelationByItsKey) {
+  Q q;
+  GDEFSTOR_QueryOperand theirs = q.Field("note", GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  GDEFSTOR_QueryOperand mine = q.Field("region",
+      GDEFSTOR_QUERY_OUTER | GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  GDEFSTOR_Query query = Page(q.Op(GDEFSTOR_QUERY_EXISTS,
+      {q.Op(GDEFSTOR_QUERY_AND,
+          {q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("bucket"),
+               q.Values({Txt("b007")})),
+              q.Cmp(GDEFSTOR_QUERY_EQ, theirs, mine)})},
+      "shop.order"));
+  std::vector<std::string> ids;
+  uint64_t total = 0;
+  Cost c = Measure([&]() {
+    ASSERT_EQ(GDEFSTOR_OK, Ask(g_big->store, "shop.cust", query, &ids, &total));
+  });
+  EXPECT_EQ(0u, total);
+  ExpectPlanNames(c, "shop.cust", {IndexOf("shop.order", "bucket")});
+  if (std::getenv("GDEFSSQLITE_SCALE_VERBOSE") != nullptr) {
+    for (const std::string & sql : Compiled(c, "shop.cust")) {
+      std::printf("membership:\n%s\n%s", sql.c_str(), Plan(sql).c_str());
+    }
+  }
+}
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);

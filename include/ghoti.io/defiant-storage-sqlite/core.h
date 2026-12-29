@@ -53,6 +53,7 @@ typedef enum GDEFSSQLITE_Result {
   GDEFSSQLITE_ERR_INVALID,     ///< A caller argument is wrong, or a missing row.
   GDEFSSQLITE_ERR_INTERNAL,    ///< A library invariant failed.
   GDEFSSQLITE_ERR_BUSY,        ///< SQLite returned busy. The call did not wait.
+  GDEFSSQLITE_ERR_BUDGET,      ///< A nested query would return more rows than its budget.
   GDEFSSQLITE_RESULT_COUNT     ///< Not a result. Closes the string table.
 } GDEFSSQLITE_Result;
 

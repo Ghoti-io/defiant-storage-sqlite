@@ -54,6 +54,8 @@ const char * gdefssqlite_result_string(GDEFSSQLITE_Result result) {
     return "Internal error";
   case GDEFSSQLITE_ERR_BUSY:
     return "Database busy";
+  case GDEFSSQLITE_ERR_BUDGET:
+    return "Row budget exceeded";
   case GDEFSSQLITE_RESULT_COUNT:
   default:
     return "Unknown error";
