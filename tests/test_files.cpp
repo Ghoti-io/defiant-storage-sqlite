@@ -390,7 +390,13 @@ TEST(ModelFiles, EveryTableAndIndexIsARecordedStep) {
       if (fixed.count(col[1]) != 0) {
         continue;
       }
-      EXPECT_EQ(1u, columns_recorded.count(tno + "/" + grp + "/" + col[1]))
+      /* A text's folded copy, in a current table, is part of the step that
+       * made the value's column. */
+      std::string name = col[1];
+      if (table[u + 1] == 'c' && name.back() == 'f') {
+        name.pop_back();
+      }
+      EXPECT_EQ(1u, columns_recorded.count(tno + "/" + grp + "/" + name))
           << table << "." << col[1] << " is no recorded step";
       checked++;
     }
