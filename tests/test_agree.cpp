@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <functional>
 #include <random>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -611,6 +612,41 @@ TEST(Agreement, CopyPlansSeekByValueAndByRecord) {
       EXPECT_NE(std::string::npos, plan.find("_k0_")) << plan;
       EXPECT_EQ(std::string::npos, plan.find("SCAN a1")) << plan;
     }
+  }
+
+  /* A `require` on the copied field seeks the copy's index by value, with a
+   * total and without one. */
+  const std::string wanted = "n1";
+  GDEFSTOR_Value value = {};
+  value.type = GDEFSTOR_FIELD_TEXT;
+  value.bytes = reinterpret_cast<const uint8_t *>(wanted.data());
+  value.len = wanted.size();
+  GDEFSTOR_QueryNode eq = {};
+  eq.op = GDEFSTOR_QUERY_EQ;
+  eq.left = sort.key;
+  eq.right.kind = GDEFSTOR_QUERY_VALUES;
+  eq.right.values = &value;
+  eq.right.value_count = 1;
+  node.require = &eq;
+  for (int skip_total = 0; skip_total < 2; skip_total++) {
+    q.skip_total = skip_total;
+    seen.sql.clear();
+    seen.on = true;
+    GDEFSTOR_NestedResult * r = nullptr;
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_nested_query(sq.store, kTenant, 2, &q, &r));
+    gdefstor_nested_result_free(r);
+    seen.on = false;
+    ASSERT_FALSE(seen.sql.empty());
+    std::string plan;
+    for (const std::string & sql : seen.sql) {
+      for (const std::string & line : PlanOf(file, sql)) {
+        plan += line + "\n";
+      }
+    }
+    EXPECT_TRUE(std::regex_search(plan,
+        std::regex("t[0-9]+_k0_[0-9]+ \\(cno=\\? AND v[0-9]+=\\?")))
+        << plan;
   }
 }
 
