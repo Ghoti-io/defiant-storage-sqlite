@@ -1044,7 +1044,8 @@ TEST_F(Scale, MembershipSeeksTheRelationByItsKey) {
 }
 
 /* A tie and a constant over two columns an index is declared over: both are
- * sought in that index. Redeclares the type, so it is the last test. */
+ * sought in that index. Redeclares the type and analyzes the file, so it is
+ * the last test. */
 TEST_F(Scale, MembershipSeeksAnIndexOverTwoColumns) {
   ASSERT_EQ(GDEFSTOR_OK, Declare(g_big->store, "shop.order",
       {Field("number", T, IDX),
@@ -1073,6 +1074,14 @@ TEST_F(Scale, MembershipSeeksAnIndexOverTwoColumns) {
       "JOIN dss_type y ON y.tno = n.tno WHERE y.name = 'shop.order' "
       "AND n.role = 17");
   ASSERT_EQ(1u, pair.size());
+  ExpectPlanNames(c, "shop.cust", {pair[0]});
+  /* And with the engine's statistics gathered, as an operator may. */
+  sqlite3 * rw = nullptr;
+  ASSERT_EQ(SQLITE_OK, sqlite3_open_v2((g_big->dir + "/7431.db").c_str(), &rw,
+      SQLITE_OPEN_READWRITE, nullptr));
+  EXPECT_EQ(SQLITE_OK,
+      sqlite3_exec(rw, "ANALYZE", nullptr, nullptr, nullptr));
+  sqlite3_close(rw);
   ExpectPlanNames(c, "shop.cust", {pair[0]});
 }
 
