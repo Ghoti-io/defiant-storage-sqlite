@@ -171,6 +171,15 @@ Node Translated(int i, char lang) {
   return n;
 }
 
+/* A relation's row: its first column one of two hundred names, its second a
+ * customer's region. */
+Node Rel(int i) {
+  Node n;
+  n.Set("c0", Txt(Id('u', i % 200, 3)));
+  n.Set("c1", Txt(Id('r', i % 100, 2)));
+  return n;
+}
+
 Node Cust(int i) {
   Node n;
   n.Set("region", Txt(Id('r', i % 100, 2)));
@@ -252,6 +261,22 @@ class Scale : public ::testing::Test {
         nullptr, nullptr, &b.store));
     ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.cust",
         {Field("region", T, IDX), Field("name", T)}));
+    /* The relations the membership tests ask: one with an index over its
+     * first column alone, one with an index over both and no other. Each test
+     * has its own, so none depends on another's declaration. */
+    ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.rel",
+        {Field("c0", T, IDX), Field("c1", T)}));
+    ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.pairrel",
+        {Field("c0", T), Field("c1", T)}, kTenant, {{"c0", 2, "c1", 2}}));
+    for (const char * rel : {"shop.rel", "shop.pairrel"}) {
+      ASSERT_EQ(GDEFSTOR_OK, InWrite(b.store, [&](GDEFSTOR_Write * w) {
+        GDEFSTOR_Result rc = GDEFSTOR_OK;
+        for (int i = 0; rc == GDEFSTOR_OK && i < 2000; i++) {
+          rc = SaveNew(w, rel, Id(rel[5] == 'r' ? 'm' : 'q', i, 5), Rel(i));
+        }
+        return rc;
+      }));
+    }
     ASSERT_EQ(GDEFSTOR_OK, Declare(b.store, "shop.order",
         {Field("number", T, IDX),
             Field("title", T, IDX | GDEFSTOR_FIELD_TRANSLATABLE),
@@ -1016,26 +1041,32 @@ TEST_F(Scale, ANestedQueryIsOneStatementThatSeeks) {
   EXPECT_EQ(text[0], text[1]);
 }
 
+/* The entities of the customers that hold a row of relation @p rel under the
+ * name u007, their region or the empty text in its second column. */
+GDEFSTOR_Query Members(Q & q, const char * rel) {
+  GDEFSTOR_QueryOperand theirs = q.Field("c1", GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  GDEFSTOR_QueryOperand mine = q.Field("region",
+      GDEFSTOR_QUERY_OUTER | GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  return Page(q.Op(GDEFSTOR_QUERY_EXISTS,
+      {q.Op(GDEFSTOR_QUERY_AND,
+          {q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("c0"), q.Values({Txt("u007")})),
+              q.Cmp(GDEFSTOR_QUERY_EQ, theirs, mine)})},
+      rel));
+}
+
 /* The membership rule over a relation: the arm that asks for a value seeks the
  * relation by its first column's index. */
 TEST_F(Scale, MembershipSeeksTheRelationByItsKey) {
   Q q;
-  GDEFSTOR_QueryOperand theirs = q.Field("note", GDEFSTOR_QUERY_EMPTY_IF_NONE);
-  GDEFSTOR_QueryOperand mine = q.Field("region",
-      GDEFSTOR_QUERY_OUTER | GDEFSTOR_QUERY_EMPTY_IF_NONE);
-  GDEFSTOR_Query query = Page(q.Op(GDEFSTOR_QUERY_EXISTS,
-      {q.Op(GDEFSTOR_QUERY_AND,
-          {q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("bucket"),
-               q.Values({Txt("b007")})),
-              q.Cmp(GDEFSTOR_QUERY_EQ, theirs, mine)})},
-      "shop.order"));
+  GDEFSTOR_Query query = Members(q, "shop.rel");
   std::vector<std::string> ids;
   uint64_t total = 0;
   Cost c = Measure([&]() {
     ASSERT_EQ(GDEFSTOR_OK, Ask(g_big->store, "shop.cust", query, &ids, &total));
   });
-  EXPECT_EQ(0u, total);
-  ExpectPlanNames(c, "shop.cust", {IndexOf("shop.order", "bucket")});
+  /* Region r07's customers, by the ten rows u007 has there. */
+  EXPECT_EQ(uint64_t(kCusts / 100), total);
+  ExpectPlanNames(c, "shop.cust", {IndexOf("shop.rel", "c0")});
   if (std::getenv("GDEFSSQLITE_SCALE_VERBOSE") != nullptr) {
     for (const std::string & sql : Compiled(c, "shop.cust")) {
       std::printf("membership:\n%s\n%s", sql.c_str(), Plan(sql).c_str());
@@ -1044,43 +1075,33 @@ TEST_F(Scale, MembershipSeeksTheRelationByItsKey) {
 }
 
 /* A tie and a constant over two columns an index is declared over: both are
- * sought in that index. Redeclares the type and analyzes the file, so it is
- * the last test. */
+ * sought in that index. */
 TEST_F(Scale, MembershipSeeksAnIndexOverTwoColumns) {
-  ASSERT_EQ(GDEFSTOR_OK, Declare(g_big->store, "shop.order",
-      {Field("number", T, IDX),
-          Field("title", T, IDX | GDEFSTOR_FIELD_TRANSLATABLE),
-          Field("bucket", T, IDX), Field("amount", I, IDX),
-          Field("buyer", R, IDX), Field("note", T), Field("contact", T, PER),
-          Group("lines", MUL, {Field("sku", T, IDX), Field("qty", I)})},
-      kTenant, {{"bucket", 6, "note", 4}}));
   Q q;
-  GDEFSTOR_QueryOperand theirs = q.Field("note", GDEFSTOR_QUERY_EMPTY_IF_NONE);
-  GDEFSTOR_QueryOperand mine = q.Field("region",
-      GDEFSTOR_QUERY_OUTER | GDEFSTOR_QUERY_EMPTY_IF_NONE);
-  GDEFSTOR_Query query = Page(q.Op(GDEFSTOR_QUERY_EXISTS,
-      {q.Op(GDEFSTOR_QUERY_AND,
-          {q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("bucket"),
-               q.Values({Txt("b007")})),
-              q.Cmp(GDEFSTOR_QUERY_EQ, theirs, mine)})},
-      "shop.order"));
+  GDEFSTOR_Query query = Members(q, "shop.pairrel");
   std::vector<std::string> ids;
   uint64_t total = 0;
   Cost c = Measure([&]() {
     ASSERT_EQ(GDEFSTOR_OK, Ask(g_big->store, "shop.cust", query, &ids, &total));
   });
-  EXPECT_EQ(0u, total);
+  EXPECT_EQ(uint64_t(kCusts / 100), total);
   std::vector<std::string> pair = Column("SELECT n.name FROM dss_name n "
-      "JOIN dss_type y ON y.tno = n.tno WHERE y.name = 'shop.order' "
+      "JOIN dss_type y ON y.tno = n.tno WHERE y.name = 'shop.pairrel' "
       "AND n.role = 17");
   ASSERT_EQ(1u, pair.size());
   ExpectPlanNames(c, "shop.cust", {pair[0]});
-  /* And with the engine's statistics gathered, as an operator may. */
+  /* And with the engine's statistics gathered for that relation's tables, as
+   * an operator may. */
+  std::string tno = Column(
+      "SELECT tno FROM dss_type WHERE name = 'shop.pairrel'")[0];
   sqlite3 * rw = nullptr;
   ASSERT_EQ(SQLITE_OK, sqlite3_open_v2((g_big->dir + "/7431.db").c_str(), &rw,
       SQLITE_OPEN_READWRITE, nullptr));
-  EXPECT_EQ(SQLITE_OK,
-      sqlite3_exec(rw, "ANALYZE", nullptr, nullptr, nullptr));
+  for (const char * role : {"_c0", "_e", "_n"}) {
+    std::string sql = "ANALYZE t" + tno + role;
+    EXPECT_EQ(SQLITE_OK,
+        sqlite3_exec(rw, sql.c_str(), nullptr, nullptr, nullptr)) << sql;
+  }
   sqlite3_close(rw);
   ExpectPlanNames(c, "shop.cust", {pair[0]});
 }

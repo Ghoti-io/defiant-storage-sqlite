@@ -35,6 +35,7 @@
 #include <ghoti.io/defiant-storage/defiant-storage.h>
 #include <ghoti.io/defiant-storage/model_backend.h>
 
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -572,6 +573,13 @@ inline GDEFSTOR_Result Tee_query(void * ctx, const char * tenant, size_t tlen,
   return rc;
 }
 
+/* A float as text that no other float has. */
+inline std::string ExactText(double v) {
+  char text[40];
+  std::snprintf(text, sizeof text, "%.17g", v);
+  return text;
+}
+
 /* Every row of a nested query's answer, comparable. */
 inline std::string NestedText(const GDEFSTOR_ModelNestedHits & h) {
   std::string s = "total=" + std::to_string(h.total);
@@ -586,7 +594,7 @@ inline std::string NestedText(const GDEFSTOR_ModelNestedHits & h) {
     for (size_t c = 0; c < h.column_count; c++) {
       const GDEFSTOR_ModelNestedValue & v = r.values[c];
       s += " [" + std::to_string(v.value.type) + " " +
-           std::to_string(v.value.integer) + " " + std::to_string(v.value.real) +
+           std::to_string(v.value.integer) + " " + ExactText(v.value.real) +
            " " +
            (v.value.len == 0
                    ? std::string()
