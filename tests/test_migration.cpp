@@ -275,14 +275,18 @@ GDEFSTOR_Result TakeSteps(GDEFSTOR_Store * s) {
         Spec("discount", GDEFSTOR_FIELD_DECIMAL, 0, 2),
     };
     std::vector<GDEFSTOR_FieldSpec> root = {
-        Spec("number", GDEFSTOR_FIELD_TEXT, GDEFSTOR_FIELD_INDEXED),
+        Spec("number", GDEFSTOR_FIELD_TEXT,
+            GDEFSTOR_FIELD_INDEXED | GDEFSTOR_FIELD_TRANSLATABLE),
         Spec("total", GDEFSTOR_FIELD_DECIMAL, 0, 2),
         Spec("placed", GDEFSTOR_FIELD_DATE),
         Spec("paid", GDEFSTOR_FIELD_BOOLEAN),
         Spec("weight", GDEFSTOR_FIELD_FLOAT),
-        Spec("note", GDEFSTOR_FIELD_TEXT, GDEFSTOR_FIELD_PERSONAL),
-        Spec("tags", GDEFSTOR_FIELD_TEXT, GDEFSTOR_FIELD_MULTIPLE),
-        Spec("lines", GDEFSTOR_FIELD_GROUP, GDEFSTOR_FIELD_MULTIPLE),
+        Spec("note", GDEFSTOR_FIELD_TEXT,
+            GDEFSTOR_FIELD_PERSONAL | GDEFSTOR_FIELD_TRANSLATABLE),
+        Spec("tags", GDEFSTOR_FIELD_TEXT,
+            GDEFSTOR_FIELD_MULTIPLE | GDEFSTOR_FIELD_PER_LANGUAGE),
+        Spec("lines", GDEFSTOR_FIELD_GROUP,
+            GDEFSTOR_FIELD_MULTIPLE | GDEFSTOR_FIELD_PER_LANGUAGE),
         Spec("memo", GDEFSTOR_FIELD_TEXT, GDEFSTOR_FIELD_PERSONAL),
     };
     root[7].children = line.data();
@@ -363,8 +367,9 @@ TEST(Migration, ANewStoreRecordsSchemaVersionOne) {
   Db db(d.File());
   EXPECT_EQ(std::vector<std::string>({"1"}),
       db.Column("SELECT version FROM dss_schema"));
-  EXPECT_EQ(std::vector<std::string>({"dss_outbox", "dss_outbox_id",
-                "dss_record", "dss_seq"}),
+  EXPECT_EQ(std::vector<std::string>({"dss_copy", "dss_copylang",
+                "dss_copywant", "dss_outbox", "dss_outbox_id", "dss_record",
+                "dss_seq"}),
       db.Column("SELECT name FROM dss_name WHERE role = 16 ORDER BY name"));
   EXPECT_EQ(std::vector<std::string>({"dss_entity_rid", "dss_type_tno"}),
       db.Column("SELECT name FROM sqlite_schema WHERE type = 'index' AND "

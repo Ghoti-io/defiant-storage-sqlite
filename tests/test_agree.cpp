@@ -36,6 +36,7 @@
 
 #include <ghoti.io/defiant-storage-memory/defiant-storage-memory.h>
 #include <ghoti.io/defiant-storage-sqlite/defiant-storage-sqlite.h>
+#include <ghoti.io/defiant-storage/nested_query.h>
 
 #include "query_gen.h"
 #include "snapshot_fixture.inc"
@@ -43,7 +44,11 @@
 
 #include <sqlite3.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <thread>
 #include <filesystem>
 #include <functional>
 #include <random>
@@ -361,6 +366,400 @@ std::string SysDo(GDEFSTOR_Store * s, const SysOp & op) {
   out = "failed " + rc_text(rc) + " " + std::to_string(parked);
   rc = gdefstor_model_outbox_parked(s, kTenant, 2, "", 0, &n);
   return out + " parked " + rc_text(rc) + " " + std::to_string(n);
+}
+
+/* ---- copies built while saves and chain changes run ---------------------- */
+
+GDEFSTOR_Result WantCopies(GDEFSTOR_Store * s, bool on) {
+  static const GDEFSTOR_QueryLanguage fr[] = {{"fr", 2}};
+  static const GDEFSTOR_QueryLanguage ca[] = {{"fr-CA", 5}, {"fr", 2}};
+  static const GDEFSTOR_CopyChain chains[] = {{fr, 1}, {ca, 2}};
+  GDEFSTOR_Write * w = nullptr;
+  GDEFSTOR_Result rc = gdefstor_write_begin(s, kTenant, 2, nullptr, &w);
+  if (rc != GDEFSTOR_OK) {
+    return rc;
+  }
+  rc = gdefstor_copies_set(w, chains, on ? 2 : 0);
+  if (rc != GDEFSTOR_OK) {
+    gdefstor_write_abort(w);
+    return rc;
+  }
+  return gdefstor_write_commit(w);
+}
+
+/* One thread of saves, translations of @p a's records with the chains turned
+ * off and on between them, against one of build batches on @p b. A call may
+ * lose to the other (BUSY or a conflict) and is made again; nothing else may
+ * fail. */
+void CopiesRace(GDEFSTOR_Store * a, GDEFSTOR_Store * b, qgen::Gen & g,
+    int * saves, int * lost_saves, int * batches, int * lost_batches) {
+  std::atomic<bool> done{false};
+  std::string builder_failed;
+  std::thread builder([&] {
+    int remaining = 1;
+    while (!done.load()) {
+      /* A call with nothing to do is not a batch of the race. */
+      const bool work = remaining != 0;
+      GDEFSTOR_Result rc = gdefstor_copies_build(b, kTenant, 2, 3, &remaining);
+      *batches += work || remaining != 0 || rc != GDEFSTOR_OK;
+      if (rc == GDEFSTOR_ERR_BUSY || rc == GDEFSTOR_ERR_CONFLICT) {
+        *lost_batches += 1;
+      } else if (rc != GDEFSTOR_OK) {
+        builder_failed = gdefstor_result_string(rc);
+        break;
+      } else if (remaining == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+  });
+  GDEFSTOR_Result rc = GDEFSTOR_OK;
+  for (int i = 0; i < 120 && rc == GDEFSTOR_OK; i++) {
+    /* Room for the builder, which an engine's lock would otherwise starve. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const std::string pid = g.OrderId(1 + i % g.norders);
+    std::string source = "en";
+    GDEFSTOR_Entity * e = nullptr;
+    if (gdefstor_entity_get(a, kTenant, 2, pid.data(), pid.size(), &e) ==
+        GDEFSTOR_OK) {
+      GDEFSTOR_EntityInfo info;
+      std::memset(&info, 0, sizeof info);
+      info.size = sizeof info;
+      gdefstor_entity_info(e, &info);
+      if (info.source_language_len > 0) {
+        source.assign(info.source_language, info.source_language_len);
+      }
+      gdefstor_entity_free(e);
+    }
+    for (int tries = 0; tries < 1000; tries++) {
+      rc = i % 17 == 16
+               ? WantCopies(a, (i / 17) % 2 == 1)
+               : g.TranslateOne(a, pid, true, source, "fr");
+      *saves += 1;
+      if (rc != GDEFSTOR_ERR_BUSY && rc != GDEFSTOR_ERR_CONFLICT) {
+        break;
+      }
+      *lost_saves += 1;
+    }
+  }
+  done.store(true);
+  builder.join();
+  EXPECT_EQ(GDEFSTOR_OK, rc) << gdefstor_result_string(rc);
+  EXPECT_EQ("", builder_failed);
+}
+
+/* Built to the end, the copies answer as the current tables do. */
+void CopiesAnswerAlike(GDEFSTOR_Store * s, qgen::Gen & g, uint32_t seed) {
+  ASSERT_EQ(GDEFSTOR_OK, WantCopies(s, true));
+  for (int remaining = 1, i = 0; remaining != 0; i++) {
+    ASSERT_LT(i, 1000);
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_copies_build(s, kTenant, 2, 50, &remaining));
+  }
+  std::vector<std::unique_ptr<qgen::Gen::Built>> asked;
+  std::vector<std::vector<std::string>> with;
+  std::vector<uint64_t> totals;
+  for (int n = 0; n < 150; n++) {
+    asked.push_back(std::make_unique<qgen::Gen::Built>());
+    g.Make(*asked.back(), "shop.order");
+    with.emplace_back();
+    uint64_t total = 0;
+    ASSERT_EQ(GDEFSTOR_OK,
+        Ask(s, "shop.order", asked.back()->q, &with.back(), &total));
+    totals.push_back(total);
+  }
+  ASSERT_EQ(GDEFSTOR_OK, WantCopies(s, false));
+  for (int n = 0; n < 150; n++) {
+    std::vector<std::string> ids;
+    uint64_t total = 0;
+    ASSERT_EQ(GDEFSTOR_OK,
+        Ask(s, "shop.order", asked[n]->q, &ids, &total));
+    EXPECT_EQ(ids, with[n]) << "seed " << seed << " query " << n;
+    EXPECT_EQ(total, totals[n]) << "seed " << seed << " query " << n;
+  }
+}
+
+TEST(Agreement, CopiesBuiltWhileSavesRunAnswerAlike) {
+  Sqlite dir;
+  ASSERT_FALSE(dir.dir.empty());
+  GDEFSSQLITE_ModelOptions o;
+  gdefssqlite_model_options_default(&o);
+  o.busy_timeout_ms = 60000;
+  o.synchronous = GDEFSSQLITE_SYNC_OFF;
+  GDEFSTOR_Store * other = nullptr;
+  for (GDEFSTOR_Store ** s : {&dir.store, &other}) {
+    ASSERT_EQ(GDEFSSQLITE_OK, gdefssqlite_model_store_create(dir.dir.c_str(),
+        &o, nullptr, nullptr, s));
+  }
+  qgen::Gen g(23);
+  g.norders = 30;
+  ASSERT_EQ(GDEFSTOR_OK, g.Populate(dir.store));
+  ASSERT_EQ(GDEFSTOR_OK, WantCopies(dir.store, true));
+  int saves = 0, lost_saves = 0, batches = 0, lost_batches = 0;
+  CopiesRace(dir.store, other, g, &saves, &lost_saves, &batches,
+      &lost_batches);
+  std::printf("copies race, SQLite: %d saves, %d lost; %d batches, %d lost\n",
+      saves, lost_saves, batches, lost_batches);
+  EXPECT_LT(0, batches);
+  CopiesAnswerAlike(dir.store, g, 23);
+  gdefstor_store_destroy(other);
+}
+
+struct Statements {
+  bool on = false;
+  std::vector<std::string> sql;
+};
+
+void CopyStatement(void * ctx, const GDEFSSQLITE_StatementStats * st) {
+  auto * seen = static_cast<Statements *>(ctx);
+  std::string sql(st->sql, st->sql_len);
+  if (seen->on && !st->exec && sql.find("_l0\"") != std::string::npos) {
+    seen->sql.push_back(sql);
+  }
+}
+
+/* The plan lines of @p sql against the tenant's file. */
+std::vector<std::string> PlanOf(const std::string & file,
+    const std::string & sql) {
+  std::vector<std::string> out;
+  sqlite3 * db = nullptr;
+  sqlite3_stmt * st = nullptr;
+  EXPECT_EQ(SQLITE_OK, sqlite3_open_v2(file.c_str(), &db, SQLITE_OPEN_READONLY,
+      nullptr));
+  EXPECT_EQ(SQLITE_OK, sqlite3_prepare_v2(db,
+      ("EXPLAIN QUERY PLAN " + sql).c_str(), -1, &st, nullptr))
+      << sqlite3_errmsg(db);
+  while (st != nullptr && sqlite3_step(st) == SQLITE_ROW) {
+    out.push_back(reinterpret_cast<const char *>(sqlite3_column_text(st, 3)));
+  }
+  sqlite3_finalize(st);
+  sqlite3_close_v2(db);
+  return out;
+}
+
+/* A filter seeks the copy's index by value; a sort with a total reads each
+ * record's copy by its key, and one without reads the index in its order. */
+TEST(Agreement, CopyPlansSeekByValueAndByRecord) {
+  Sqlite sq;
+  ASSERT_FALSE(sq.dir.empty());
+  Statements seen;
+  GDEFSSQLITE_ModelOptions o;
+  gdefssqlite_model_options_default(&o);
+  o.on_statement = CopyStatement;
+  o.on_statement_ctx = &seen;
+  ASSERT_EQ(GDEFSSQLITE_OK, gdefssqlite_model_store_create(sq.dir.c_str(), &o,
+      nullptr, nullptr, &sq.store));
+  qgen::Gen g(11);
+  g.norders = 40;
+  ASSERT_EQ(GDEFSTOR_OK, g.Populate(sq.store));
+  const GDEFSTOR_QueryLanguage fr = {"fr", 2};
+  const GDEFSTOR_CopyChain chain = {&fr, 1};
+  GDEFSTOR_Write * w = nullptr;
+  ASSERT_EQ(GDEFSTOR_OK,
+      gdefstor_write_begin(sq.store, kTenant, 2, nullptr, &w));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_copies_set(w, &chain, 1));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_write_commit(w));
+  for (int remaining = 1, i = 0; remaining != 0; i++) {
+    ASSERT_LT(i, 100);
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_copies_build(sq.store, kTenant, 2, 50, &remaining));
+  }
+
+  GDEFSTOR_NestedTarget target = {};
+  target.size = sizeof target;
+  target.type = "shop.order";
+  target.type_len = 10;
+  GDEFSTOR_NestedSort sort = {};
+  sort.size = sizeof sort;
+  sort.key.kind = GDEFSTOR_QUERY_FIELD;
+  sort.key.field = "number";
+  sort.key.field_len = 6;
+  GDEFSTOR_NestedNode node = {};
+  node.size = sizeof node;
+  node.kind = GDEFSTOR_NESTED_BASE;
+  node.targets = &target;
+  node.target_count = 1;
+  node.sorts = &sort;
+  node.sort_count = 1;
+  GDEFSTOR_NestedQuery q = {};
+  q.size = sizeof q;
+  q.nodes = &node;
+  q.node_count = 1;
+  q.languages = &fr;
+  q.language_count = 1;
+  q.limit = 5;
+  const std::string file = sq.dir + "/7431.db";
+  for (int skip_total = 0; skip_total < 2; skip_total++) {
+    q.skip_total = skip_total;
+    seen.sql.clear();
+    seen.on = true;
+    GDEFSTOR_NestedResult * r = nullptr;
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_nested_query(sq.store, kTenant, 2, &q, &r));
+    gdefstor_nested_result_free(r);
+    seen.on = false;
+    ASSERT_FALSE(seen.sql.empty());
+    std::string plan;
+    for (const std::string & sql : seen.sql) {
+      for (const std::string & line : PlanOf(file, sql)) {
+        plan += line + "\n";
+      }
+    }
+    if (skip_total == 0) {
+      EXPECT_NE(std::string::npos, plan.find("cno=? AND ent=? AND item=?"))
+          << plan;
+    } else {
+      EXPECT_NE(std::string::npos, plan.find("_k0_")) << plan;
+      EXPECT_EQ(std::string::npos, plan.find("SCAN a1")) << plan;
+    }
+  }
+}
+
+/* A copy row written over from outside changes what a filter and a sort
+ * answer, which shows they read it, and no column or test column, which
+ * shows nothing else does. */
+TEST(Agreement, ACopyIsReadByFiltersAndSortsAlone) {
+  Sqlite sq;
+  ASSERT_FALSE(sq.dir.empty());
+  GDEFSTOR_ModelBackend model;
+  ASSERT_EQ(GDEFSSQLITE_OK, gdefssqlite_model_backend(sq.dir.c_str(), nullptr,
+      nullptr, &model));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_store_open(&model, nullptr, nullptr,
+      &sq.store));
+  qgen::Gen g(11);
+  g.norders = 20;
+  ASSERT_EQ(GDEFSTOR_OK, g.Populate(sq.store));
+  const GDEFSTOR_QueryLanguage fr = {"fr", 2};
+  const GDEFSTOR_CopyChain chain = {&fr, 1};
+  GDEFSTOR_Write * w = nullptr;
+  ASSERT_EQ(GDEFSTOR_OK,
+      gdefstor_write_begin(sq.store, kTenant, 2, nullptr, &w));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_copies_set(w, &chain, 1));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_write_commit(w));
+  for (int remaining = 1, i = 0; remaining != 0; i++) {
+    ASSERT_LT(i, 100);
+    ASSERT_EQ(GDEFSTOR_OK,
+        gdefstor_copies_build(sq.store, kTenant, 2, 50, &remaining));
+  }
+
+  GDEFSTOR_QueryOperand number;
+  std::memset(&number, 0, sizeof number);
+  number.kind = GDEFSTOR_QUERY_FIELD;
+  number.field = "number";
+  number.field_len = 6;
+  const std::string marked = "zzz";
+  GDEFSTOR_Value value;
+  std::memset(&value, 0, sizeof value);
+  value.type = GDEFSTOR_FIELD_TEXT;
+  value.bytes = reinterpret_cast<const uint8_t *>(marked.data());
+  value.len = marked.size();
+  GDEFSTOR_QueryOperand constant;
+  std::memset(&constant, 0, sizeof constant);
+  constant.kind = GDEFSTOR_QUERY_VALUES;
+  constant.values = &value;
+  constant.value_count = 1;
+  GDEFSTOR_QueryNode eq;
+  std::memset(&eq, 0, sizeof eq);
+  eq.op = GDEFSTOR_QUERY_EQ;
+  eq.left = number;
+  eq.right = constant;
+  GDEFSTOR_QuerySort sort;
+  std::memset(&sort, 0, sizeof sort);
+  sort.key = number;
+  GDEFSTOR_Query q;
+  std::memset(&q, 0, sizeof q);
+  q.size = sizeof q;
+  q.languages = &fr;
+  q.language_count = 1;
+  std::vector<std::string> before, after, matched;
+  uint64_t total = 0;
+  q.sorts = &sort;
+  q.sort_count = 1;
+  ASSERT_EQ(GDEFSTOR_OK, Ask(sq.store, "shop.order", q, &before, &total));
+  q.where = &eq;
+  ASSERT_EQ(GDEFSTOR_OK, Ask(sq.store, "shop.order", q, &matched, &total));
+  EXPECT_EQ(0u, total);
+
+  /* Give the last record of the sort a value that sorts it first. */
+  ASSERT_LT(2u, before.size());
+  {
+    sqlite3 * db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open_v2((sq.dir + "/7431.db").c_str(), &db,
+        SQLITE_OPEN_READWRITE, nullptr));
+    auto one = [&](const std::string & sql) {
+      sqlite3_stmt * st = nullptr;
+      std::string out;
+      EXPECT_EQ(SQLITE_OK,
+          sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr))
+          << sql << ": " << sqlite3_errmsg(db);
+      if (st != nullptr && sqlite3_step(st) == SQLITE_ROW) {
+        out = reinterpret_cast<const char *>(sqlite3_column_text(st, 0));
+      }
+      sqlite3_finalize(st);
+      return out;
+    };
+    const std::string t = "t" +
+        one("SELECT tno FROM dss_type WHERE name = 'shop.order'") + "_l0";
+    const std::string col = one("SELECT name FROM pragma_table_info('" + t +
+        "') WHERE name GLOB 'v[0-9]*' AND name NOT GLOB '*f' LIMIT 1");
+    ASSERT_FALSE(col.empty()) << t;
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, ("UPDATE " + t + " SET " + col +
+        " = ' ' || 'zzz' WHERE ent = (SELECT rid FROM " +
+        t.substr(0, t.size() - 3) + "_e WHERE pid = '" + before.back() + "')")
+        .c_str(), nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+  }
+  const std::string shifted = " zzz";
+  value.bytes = reinterpret_cast<const uint8_t *>(shifted.data());
+  value.len = shifted.size();
+  ASSERT_EQ(GDEFSTOR_OK, Ask(sq.store, "shop.order", q, &matched, &total));
+  ASSERT_EQ(1u, total);
+  EXPECT_EQ(before.back(), matched[0]);
+  q.where = nullptr;
+  ASSERT_EQ(GDEFSTOR_OK, Ask(sq.store, "shop.order", q, &after, &total));
+  EXPECT_NE(before, after);
+
+  /* The nested form: the filter finds it; its column and its test do not. */
+  GDEFSTOR_NestedTarget target;
+  std::memset(&target, 0, sizeof target);
+  target.size = sizeof target;
+  target.type = "shop.order";
+  target.type_len = 10;
+  target.where = &eq;
+  GDEFSTOR_NestedNode node;
+  std::memset(&node, 0, sizeof node);
+  node.size = sizeof node;
+  node.kind = GDEFSTOR_NESTED_BASE;
+  node.targets = &target;
+  node.target_count = 1;
+  const GDEFSTOR_QueryNode * tests[1] = {&eq};
+  GDEFSTOR_NestedColumn cols[2];
+  std::memset(cols, 0, sizeof cols);
+  cols[0].size = sizeof cols[0];
+  cols[0].operand = number;
+  cols[1].size = sizeof cols[1];
+  cols[1].tests = tests;
+  cols[1].test_count = 1;
+  GDEFSTOR_NestedQuery nq;
+  std::memset(&nq, 0, sizeof nq);
+  nq.size = sizeof nq;
+  nq.nodes = &node;
+  nq.node_count = 1;
+  nq.columns = cols;
+  nq.column_count = 2;
+  nq.languages = &fr;
+  nq.language_count = 1;
+  GDEFSTOR_NestedResult * r = nullptr;
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_nested_query(sq.store, kTenant, 2, &nq, &r));
+  ASSERT_EQ(1u, gdefstor_nested_result_rows(r));
+  GDEFSTOR_NestedValue v;
+  std::memset(&v, 0, sizeof v);
+  v.size = sizeof v;
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_nested_result_value(r, 0, 0, &v));
+  EXPECT_NE(shifted, std::string(
+      reinterpret_cast<const char *>(v.value.bytes), v.value.len));
+  ASSERT_EQ(GDEFSTOR_OK, gdefstor_nested_result_value(r, 0, 1, &v));
+  EXPECT_EQ(0, v.value.integer);
+  gdefstor_nested_result_free(r);
 }
 
 /* A seeded sequence of record, counter and outbox calls, made alike on every
