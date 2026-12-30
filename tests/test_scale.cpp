@@ -1043,6 +1043,39 @@ TEST_F(Scale, MembershipSeeksTheRelationByItsKey) {
   }
 }
 
+/* A tie and a constant over two columns an index is declared over: both are
+ * sought in that index. Redeclares the type, so it is the last test. */
+TEST_F(Scale, MembershipSeeksAnIndexOverTwoColumns) {
+  ASSERT_EQ(GDEFSTOR_OK, Declare(g_big->store, "shop.order",
+      {Field("number", T, IDX),
+          Field("title", T, IDX | GDEFSTOR_FIELD_TRANSLATABLE),
+          Field("bucket", T, IDX), Field("amount", I, IDX),
+          Field("buyer", R, IDX), Field("note", T), Field("contact", T, PER),
+          Group("lines", MUL, {Field("sku", T, IDX), Field("qty", I)})},
+      kTenant, {{"bucket", 6, "note", 4}}));
+  Q q;
+  GDEFSTOR_QueryOperand theirs = q.Field("note", GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  GDEFSTOR_QueryOperand mine = q.Field("region",
+      GDEFSTOR_QUERY_OUTER | GDEFSTOR_QUERY_EMPTY_IF_NONE);
+  GDEFSTOR_Query query = Page(q.Op(GDEFSTOR_QUERY_EXISTS,
+      {q.Op(GDEFSTOR_QUERY_AND,
+          {q.Cmp(GDEFSTOR_QUERY_EQ, q.Field("bucket"),
+               q.Values({Txt("b007")})),
+              q.Cmp(GDEFSTOR_QUERY_EQ, theirs, mine)})},
+      "shop.order"));
+  std::vector<std::string> ids;
+  uint64_t total = 0;
+  Cost c = Measure([&]() {
+    ASSERT_EQ(GDEFSTOR_OK, Ask(g_big->store, "shop.cust", query, &ids, &total));
+  });
+  EXPECT_EQ(0u, total);
+  std::vector<std::string> pair = Column("SELECT n.name FROM dss_name n "
+      "JOIN dss_type y ON y.tno = n.tno WHERE y.name = 'shop.order' "
+      "AND n.role = 17");
+  ASSERT_EQ(1u, pair.size());
+  ExpectPlanNames(c, "shop.cust", {pair[0]});
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

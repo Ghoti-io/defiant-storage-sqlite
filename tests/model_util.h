@@ -123,7 +123,8 @@ inline GDEFSTOR_Result InWrite(GDEFSTOR_Store * store,
 }
 
 inline GDEFSTOR_Result Declare(GDEFSTOR_Store * store, const std::string & type,
-    const std::vector<F> & fields, const char * tenant = kTenant) {
+    const std::vector<F> & fields, const char * tenant = kTenant,
+    const std::vector<GDEFSTOR_IndexSpec> & indexes = {}) {
   SpecArena arena;
   GDEFSTOR_TypeSpec spec;
   std::memset(&spec, 0, sizeof spec);
@@ -132,6 +133,8 @@ inline GDEFSTOR_Result Declare(GDEFSTOR_Store * store, const std::string & type,
   spec.name_len = type.size();
   spec.fields = arena.Make(fields);
   spec.field_count = fields.size();
+  spec.indexes = indexes.data();
+  spec.index_count = indexes.size();
   return InWrite(store, [&](GDEFSTOR_Write * w) {
     return gdefstor_type_declare(w, &spec);
   }, tenant);
