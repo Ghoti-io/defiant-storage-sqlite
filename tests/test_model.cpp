@@ -173,6 +173,8 @@ GDEFSTOR_Result KeyStoreOpen(const GDEFSTOR_KeyCipher * cipher,
 
 #include "model.inc"
 namespace model_conformance {
+/* The widest trees of the sweep pass the statement bound. */
+const int kNestedSweepLimited = 24;
 #include "nested.inc"
 #include "membership.inc"
 
