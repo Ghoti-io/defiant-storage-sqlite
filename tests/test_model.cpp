@@ -175,6 +175,85 @@ GDEFSTOR_Result KeyStoreOpen(const GDEFSTOR_KeyCipher * cipher,
 namespace model_conformance {
 #include "nested.inc"
 #include "membership.inc"
+
+namespace nested {
+
+/* SQLite bounds the depth of one expression, which no other engine of this
+ * port does, so the deepest query the port and the compiler accept is prepared
+ * and run: lists four deep, eight single hops under them, a predicate at the
+ * port's depth, sixteen membership rules of which one holds at every node, and
+ * a node of eight target types. */
+TEST_F(ModelNested, TheDeepestAcceptedQueryRunsOnSqlite) {
+  std::vector<std::string> types;
+  for (int i = 0; i < GDEFSTOR_NESTED_MAX_TARGETS; i++) {
+    types.push_back("nq.h" + std::to_string(i));
+    ASSERT_EQ(GDEFSTOR_OK, Declare(types[i].c_str(),
+        {F("title", GDEFSTOR_FIELD_TEXT),
+            F("next", GDEFSTOR_FIELD_REFERENCE)}));
+  }
+  Row(kMember, "m1", Text("pr1"), "t");
+  std::vector<std::string> ids;
+  for (int i = 0; i < GDEFSTOR_NESTED_MAX_TARGETS; i++) {
+    ids.push_back("r" + std::to_string(i));
+  }
+  for (int i = 0; i < GDEFSTOR_NESTED_MAX_TARGETS; i++) {
+    Node n;
+    n.Set("title", Text("t"))
+        .Set("next",
+            Ref(ids[(i + 1) % GDEFSTOR_NESTED_MAX_TARGETS].c_str()));
+    Make(types[i].c_str(), ids[i], n);
+  }
+
+  Tree t;
+  std::vector<std::string> principals;
+  for (int i = 0; i < 16; i++) {
+    principals.push_back("pr" + std::to_string(16 - i));
+  }
+  std::vector<const GDEFSTOR_QueryNode *> grants;
+  for (const std::string & p : principals) {
+    grants.push_back(t.q.Op(GDEFSTOR_QUERY_EXISTS,
+        {t.q.Op(GDEFSTOR_QUERY_AND,
+            {t.Eq(t.q.Field("c0"), p.c_str()),
+                t.q.Cmp(GDEFSTOR_QUERY_EQ, t.q.Field("c1"),
+                    t.q.Field("title", true))})},
+        kMember));
+  }
+  const GDEFSTOR_QueryNode * any = t.q.Op(GDEFSTOR_QUERY_OR, grants);
+  /* The list of rules is four deep: OR, EXISTS, AND and a comparison. */
+  const GDEFSTOR_QueryNode * deep = any;
+  for (int i = 4; i < GDEFSTOR_QUERY_MAX_DEPTH; i++) {
+    deep = t.q.Op(i % 2 == 0 ? GDEFSTOR_QUERY_AND : GDEFSTOR_QUERY_OR,
+        {t.Eq(t.q.Field("title"), i % 2 == 0 ? "t" : "no"), deep});
+  }
+  auto all = [&](const GDEFSTOR_QueryNode * where) {
+    std::vector<GDEFSTOR_NestedTarget> out;
+    for (const std::string & type : types) {
+      out.push_back(t.T(type, where));
+    }
+    return out;
+  };
+  size_t at = t.Base(types[0], deep);
+  for (int i = 0; i < GDEFSTOR_NESTED_MAX_DEPTH; i++) {
+    at = t.Reverse(at, "next", {t.T(types[(7 - i) % 8], any)});
+    t.Col(t.F(at, "title"));
+  }
+  for (int i = 0; i < 7; i++) {
+    at = t.Follow(at, "next", {t.T(types[(5 + i) % 8], any)});
+  }
+  at = t.Follow(at, "next", all(any));
+  t.Col(t.F(at, "title"));
+  Out out = Fetch(store, t);
+  ASSERT_EQ(GDEFSTOR_OK, out.rc);
+  EXPECT_FALSE(out.rows.empty());
+  ASSERT_EQ(GDEFSTOR_OK, InWrite([&](GDEFSTOR_Write * w) {
+    return CheckNested(w, t);
+  }));
+  /* The predicate is as deep as the port takes: one more is over. */
+  t.Targets(0, {t.T(types[0], t.q.Op(GDEFSTOR_QUERY_NOT, {deep}))});
+  EXPECT_EQ(GDEFSTOR_ERR_LIMIT, Fetch(store, t).rc);
+}
+
+} // namespace nested
 } // namespace model_conformance
 #include "keystore.inc"
 

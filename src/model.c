@@ -79,6 +79,7 @@ static void fill_dialect(GDEFSSQL_Dialect * d) {
   d->lateral_joins = 0;
   d->exists_fence = NULL;
   d->max_joins = 64;
+  d->max_statement = 262144;
   d->ddl_transactional = 1;
   /* SQLite has no identifier limit; the smallest engine's is kept so that a
    * name made here is valid everywhere (AD-13). */
